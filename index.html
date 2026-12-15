@@ -50,6 +50,8 @@
   @media(max-width:450px){.hero svg{height:auto;width:115%}.hero{height:235px;margin:16px 0 20px}.brand small{font-size:10px}.level:last-child svg{width:70px}}
   #reader:not([hidden]){display:flex;flex-direction:column;height:100vh;height:100dvh}
   header{padding:6px 10px}header button{flex-shrink:0}
+  #speechStatus:not(:empty){padding:7px 15px;background:#fff2dc;color:#793723;font:15px/1.5 system-ui,sans-serif}
+  #voiceTest{background:transparent;border:0;font-size:16px;width:auto;margin:0}
   iframe{flex:1;min-height:0;border:0;width:100%}
 </style>
 <main>
@@ -111,6 +113,7 @@
     <label for="password">学习页访问密码</label>
     <input id="password" type="password" autocomplete="current-password" required>
     <button>打开课程目录</button>
+    <button type="button" id="voiceTest" style="color:#19394a">🔊 试听日语 · こんにちは</button>
     <div role="alert" id="error"></div>
   </form>
   <section id="levels" hidden>
@@ -189,6 +192,8 @@ form.onsubmit = async event => {
       number.textContent = course.title.slice(0, 2);
       button.append(number, course.title.slice(3));
       button.onclick = () => {
+        reader.insertBefore(speechStatus, frame);
+        stopSpeech();
         frame.srcdoc = lessonPage(course.html);
         main.hidden = true;
         reader.hidden = false;
@@ -203,7 +208,69 @@ form.onsubmit = async event => {
     form.querySelector('button').disabled = false;
   }
 };
+const speechStatus = document.createElement('div');
+speechStatus.id = 'speechStatus';
+speechStatus.setAttribute('role', 'status');
+form.append(speechStatus);
+const synth = window.speechSynthesis;
+let activeSpeech;
+let speechTimer;
+function stopSpeech() {
+  clearTimeout(speechTimer);
+  activeSpeech = null;
+  if (synth?.speaking || synth?.pending) synth.cancel();
+  speechStatus.textContent = '';
+}
+function speakJapanese(text) {
+  stopSpeech();
+  if (!synth || !window.SpeechSynthesisUtterance) {
+    speechStatus.textContent = '浏览器不支持系统朗读。请在 Safari 或 Chrome 中打开。';
+    return;
+  }
+  const utterance = new SpeechSynthesisUtterance(text);
+  activeSpeech = utterance;
+  utterance.lang = 'ja-JP';
+  utterance.rate = 0.9;
+  const voices = synth.getVoices().filter(v => /^ja([-_]|$)/i.test(v.lang));
+  if (voices.length) utterance.voice = voices.find(v => v.localService) || voices[0];
+  const install = '请在系统设置中下载日语语音，确认系统能试听后重新打开网页。';
+  const messages = {
+    'language-unavailable': install,
+    'voice-unavailable': install,
+    'synthesis-unavailable': '系统朗读服务不可用。' + install,
+    'not-allowed': '浏览器阻止了播放。请在 Safari 或 Chrome 中直接打开后点按试听。',
+    'network': '语音服务连接失败。请检查网络，或下载离线日语语音。',
+    'audio-busy': '音频设备正忙，请结束通话或其他播放后重试。',
+    'audio-hardware': '音频输出不可用，请检查蓝牙耳机或扬声器。'
+  };
+  function finish(message) {
+    if (activeSpeech !== utterance) return;
+    clearTimeout(speechTimer);
+    activeSpeech = null;
+    speechStatus.textContent = message;
+  }
+  utterance.onerror = e => finish(messages[e.error] || `朗读失败（${e.error}）。${install}`);
+  utterance.onstart = () => {
+    if (activeSpeech !== utterance) return;
+    clearTimeout(speechTimer);
+    speechStatus.textContent = '正在朗读日语…';
+  };
+  utterance.onend = () => finish(reader.hidden ? '系统已结束播放。若没听见，请检查媒体音量、静音模式和蓝牙输出。' : '');
+  speechStatus.textContent = '正在启动日语语音…';
+  speechTimer = setTimeout(() => {
+    finish('系统朗读未响应。' + install);
+    synth.cancel();
+  }, 6000);
+  if (synth.paused) synth.resume();
+  synth.speak(utterance);
+}
+document.querySelector('#voiceTest').onclick = () => speakJapanese('こんにちは。');
+// 在原始点击事件中同步使用顶层窗口的语音服务。
+frame.onload = () => {
+  if (!reader.hidden) frame.contentWindow.speak = speakJapanese;
+};
 document.querySelector('#back').onclick = () => {
+  stopSpeech();
   frame.removeAttribute('srcdoc');
   reader.hidden = true;
   main.hidden = false;
