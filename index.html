@@ -148,7 +148,7 @@
   </nav>
 </main>
 <section id="reader" hidden>
-  <header><button id="back">‹ 课程目录</button><span>返回后清空本次答题进度，保留收藏</span></header>
+  <header><button id="back">‹ 课程目录</button><span>返回后清空本次作答，保留收藏和做题进度</span></header>
   <iframe title="文法练习"></iframe>
 </section>
 <script>
@@ -182,18 +182,38 @@ let library = [];
 let currentLevel = 'N5';
 let favoritesOnly = false;
 let storagePrefix;
+let progressPrefix;
 let activeCourse;
 
 function courseKey(course) {
   return `${storagePrefix}${course.level}:${course.title.slice(0,2)}`;
 }
-function savedNumbers(course) {
-  const data = localStorage.getItem(courseKey(course));
+function savedNumbers(course, key = courseKey(course)) {
+  const data = localStorage.getItem(key);
   const numbers = data === null ? [] : JSON.parse(data);
   if (!Array.isArray(numbers) || !numbers.every(n => Number.isInteger(n) && n >= 1 && n <= 50)) {
-    throw new Error('收藏数据格式异常');
+    throw new Error('存储数据格式异常');
   }
   return new Set(numbers);
+}
+function progressKey(course) {
+  return `${progressPrefix}${course.level}:${course.title.slice(0,2)}`;
+}
+function markDone(no) {
+  try {
+    const done = savedNumbers(activeCourse, progressKey(activeCourse));
+    if (done.has(no)) return;
+    done.add(no);
+    localStorage.setItem(progressKey(activeCourse), JSON.stringify([...done]));
+  } catch (err) { console.warn('未能保存做题进度：' + err.message); }
+}
+function readProgress(courses) {
+  try {
+    return courses.map(course => savedNumbers(course, progressKey(course)).size);
+  } catch (err) {
+    storageError.textContent = '无法读取做题进度，请检查浏览器网站存储设置。' + err.message;
+    return null;
+  }
 }
 function readCounts(courses) {
   try {
@@ -227,6 +247,7 @@ function showCourses() {
   storageError.textContent = '';
   const counts = readCounts(courses);
   if (favoritesOnly && !counts) return;
+  const progress = favoritesOnly ? null : readProgress(courses);
   levels.hidden = true;
   nav.hidden = false;
   nav.querySelector('h2').textContent = currentLevel + (favoritesOnly ? ' · 我的收藏' : ' · 文法');
@@ -237,7 +258,7 @@ function showCourses() {
     const button = document.createElement('button');
     const number = document.createElement('b');
     number.textContent = course.title.slice(0,2);
-    button.append(number, course.title.slice(3) + (favoritesOnly ? ` · ${counts[i]} 题` : ''));
+    button.append(number, course.title.slice(3) + (favoritesOnly ? ` · ${counts[i]} 题` : progress ? ` (${progress[i]}/50)` : ''));
     button.onclick = () => {
       activeCourse = course;
       let numbers = null;
@@ -246,7 +267,8 @@ function showCourses() {
         catch (err) { storageError.textContent = '无法打开收藏：' + err.message; return; }
         if (!numbers.length) return showCourses();
       }
-      frame.srcdoc = withFavorites(course.html, numbers);
+      try { frame.srcdoc = withFavorites(course.html, numbers); }
+      catch (err) { storageError.textContent = '无法打开课程：' + err.message; return; }
       document.querySelector('#back').textContent = favoritesOnly ? '‹ 我的收藏' : '‹ 课程目录';
       main.hidden = true;
       reader.hidden = false;
@@ -278,9 +300,17 @@ function withFavorites(html, numbers) {
     .star{flex:none;min-height:40px;font-size:16px}
     .star[aria-pressed=true]{background:var(--accent-soft);color:var(--accent);border-color:currentColor}
   </style>`;
-  const head = "card.appendChild(el('div', 'head', '第 ' + (i + 1) + ' 题 · ' + q.tag));";
-  html = html.replace('</head>',style + '</head>').replace(head,
+  const swap = (from, to) => {
+    if (!html.includes(from)) throw new Error('课程页面格式异常');
+    html = html.replace(from, to);
+  };
+  html = html.replace('</head>',style + '</head>');
+  swap("card.appendChild(el('div', 'head', '第 ' + (i + 1) + ' 题 · ' + q.tag));",
     "card.appendChild(el('div','head','第 ' + q.no + ' 题 · ' + q.tag)); parent.attachFavorite(card.firstElementChild, q.no);");
+  // 允许改选：不再锁定选项，改选时清除上一次的对错标记。
+  swap("box.querySelectorAll('button').forEach(x => { x.disabled = true; });",
+    "box.querySelectorAll('button').forEach(x => { x.classList.remove('right', 'wrong'); }); card.classList.remove('ok', 'ng');");
+  swap("state.set(q, { ok, userText });", "state.set(q, { ok, userText }); parent.markDone(q.no);");
   if (!numbers) return html;
   return html.replace('function init() {',`function init() {
       const saved = new Set(${JSON.stringify(numbers)});
@@ -353,6 +383,7 @@ form.onsubmit = async event => {
       ...course, level:'N5', html:lessonPage(course.html)
     });
     storagePrefix = `japanese-study:favorites:${user}:`;
+    progressPrefix = `japanese-study:progress:${user}:`;
     form.hidden = true;
     document.querySelector('#identity').textContent = '当前账号 · ' + user;
     session.hidden = false;
