@@ -44,7 +44,15 @@
   .menus:not([hidden]){display:flex;gap:4px;padding:4px;background:#e9ece6;border-radius:15px;margin:16px 0}
   .menus button{flex:1;background:none;border:0;font-weight:bold}
   .menus [aria-pressed="true"]{color:white;background:#244b54;box-shadow:0 2px 5px #19394a24}
-  #storageError{color:#a13729}
+  #storageError,#syncStatus.bad{color:#a13729}
+  .heading .tools{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+  #syncPanel{margin-top:14px;padding:18px;border:1px solid #e7e1d2;border-radius:16px;background:#fffdf8}
+  #syncPanel p{font:14px/1.6 system-ui,sans-serif;color:#536970}
+  #syncPanel a{color:#a13729}
+  #syncPanel .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  #syncPanel .row button{flex:1}
+  #syncSave{background:#244b54;color:white;border:0}
+  #syncStatus{display:block;margin-top:10px}
   #empty{padding:20px 0}
   @media(max-width:810px){
     .hero{height:275px}.hero svg{height:180px}.title{padding:20px}
@@ -124,7 +132,20 @@
     <button>打开课程目录</button>
     <div role="alert" id="error"></div>
   </form>
-  <div id="session" hidden><div class="heading"><span id="identity"></span><button id="logout">退出账号</button></div></div>
+  <div id="session" hidden>
+    <div class="heading"><span id="identity"></span><span class="tools"><button id="syncToggle" aria-expanded="false" aria-controls="syncPanel">☁ 云同步</button><button id="logout">退出账号</button></span></div>
+    <div id="syncPanel" hidden>
+      <p>收藏和做题进度会保存到你 GitHub 账号下的一个私密 Gist，在其他设备填入同一个 Token 即可同步。Token 只保存在当前浏览器中。</p>
+      <p>创建 Token：打开 <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">GitHub Token 设置</a>，在 Account permissions 中把 <b>Gists</b> 设为 Read and write，不需要授予其他权限。也可以使用只勾选 gist 的 classic Token。</p>
+      <input id="syncToken" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 GitHub Token（github_pat_… 或 ghp_…）">
+      <div class="row">
+        <button id="syncSave">保存并同步</button>
+        <button id="syncNow">立即同步</button>
+        <button id="syncOff">在本设备断开</button>
+      </div>
+      <small id="syncStatus" role="status"></small>
+    </div>
+  </div>
   <div class="menus" role="group" aria-label="学习菜单" hidden>
     <button id="bank" aria-pressed="true">文法题库</button>
     <button id="saved" aria-pressed="false">我的收藏</button>
@@ -205,6 +226,7 @@ function markDone(no) {
     if (done.has(no)) return;
     done.add(no);
     localStorage.setItem(progressKey(activeCourse), JSON.stringify([...done]));
+    scheduleSync();
   } catch (err) { console.warn('未能保存做题进度：' + err.message); }
 }
 function readProgress(courses) {
@@ -229,7 +251,7 @@ function showLevels(saved) {
   levels.hidden = false;
   document.querySelector('#bank').setAttribute('aria-pressed', String(!saved));
   document.querySelector('#saved').setAttribute('aria-pressed', String(saved));
-  document.querySelector('#hint').textContent = saved ? '按级别复习 · 仅保存在本浏览器的当前账号下' : '从 N5 入门';
+  document.querySelector('#hint').textContent = saved ? (syncToken() ? '按级别复习 · 已开启云同步' : '按级别复习 · 仅保存在本浏览器，可在「云同步」中开启跨设备同步') : '从 N5 入门';
   storageError.textContent = '';
   levels.querySelectorAll('.level').forEach(button => {
     const courses = library.filter(course => course.level === button.id.toUpperCase());
@@ -242,7 +264,7 @@ function showLevels(saved) {
       : (open ? `文法 · ${courses.length} 课 ›` : '尚未开放');
   });
 }
-function showCourses() {
+function showCourses(focus = true) {
   const courses = library.filter(course => course.level === currentLevel);
   storageError.textContent = '';
   const counts = readCounts(courses);
@@ -279,7 +301,7 @@ function showCourses() {
     ? `已收藏 ${counts.reduce((a,b) => a+b, 0)} 题 · 选择课程开始复习`
     : `${courses.length} 个专题 · 每课 50 道单选题`;
   document.querySelector('#empty').hidden = list.childElementCount > 0;
-  document.querySelector('#home').focus();
+  if (focus) document.querySelector('#home').focus();
 }
 document.querySelector('#bank').onclick = () => showLevels(false);
 document.querySelector('#saved').onclick = () => showLevels(true);
@@ -340,6 +362,7 @@ function attachFavorite(head, no) {
       if (button.getAttribute('aria-pressed') === 'true') numbers.delete(no);
       else numbers.add(no);
       localStorage.setItem(courseKey(course), JSON.stringify([...numbers]));
+      logFavorite(course, no, numbers.has(no));
       paint(numbers.has(no));
     } catch (err) { alert('未能保存收藏，请检查浏览器网站存储设置。' + err.message); }
   };
@@ -350,7 +373,10 @@ const frame = document.querySelector('iframe');
 const password = document.querySelector('#password');
 const account = document.querySelector('#account');
 const session = document.querySelector('#session');
-document.querySelector('#logout').onclick = () => location.reload();
+document.querySelector('#logout').onclick = async () => {
+  if (syncDirty) await syncNow();
+  location.reload();
+};
 const errorBox = document.querySelector('#error');
 form.onsubmit = async event => {
   event.preventDefault();
@@ -384,11 +410,13 @@ form.onsubmit = async event => {
     });
     storagePrefix = `japanese-study:favorites:${user}:`;
     progressPrefix = `japanese-study:progress:${user}:`;
+    syncUser = user;
     form.hidden = true;
     document.querySelector('#identity').textContent = '当前账号 · ' + user;
     session.hidden = false;
     menus.hidden = false;
     showLevels(false);
+    initSync();
   } catch (err) {
     errorBox.textContent = err.name === 'OperationError' ? '密码不正确或文件损坏，请重试。' : '打开失败：' + err.message;
   } finally {
@@ -401,5 +429,234 @@ document.querySelector('#back').onclick = () => {
   main.hidden = false;
   showCourses();
 };
+// 云同步：收藏按每题最后修改时间合并，取消收藏也能同步；做题进度只增不减，取并集。
+const GIST_API = 'https://api.github.com/gists';
+const FAVORITE_ID = /^N[1-5]:\d{2}:([1-9]|[1-4]\d|50)$/;
+const COURSE_ID = /^N[1-5]:\d{2}$/;
+const syncStatus = document.querySelector('#syncStatus');
+const syncToggle = document.querySelector('#syncToggle');
+const syncPanel = document.querySelector('#syncPanel');
+const syncInput = document.querySelector('#syncToken');
+let syncUser;
+let syncTimer;
+let syncRunning = null;
+let syncAgain = false;
+let syncDirty = false;
+
+function syncStore(name, value) {
+  const key = `japanese-study:sync:${syncUser}:${name}`;
+  if (value === undefined) {
+    try { return localStorage.getItem(key); } catch { return null; }
+  }
+  if (value === null) localStorage.removeItem(key);
+  else localStorage.setItem(key, value);
+}
+function syncToken() { return syncUser ? syncStore('token') : null; }
+function syncFile() { return `japanese-study-sync-${syncUser}.json`; }
+function courseId(course) { return `${course.level}:${course.title.slice(0,2)}`; }
+function entries(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? Object.entries(value) : [];
+}
+function validFavorite(id, entry) {
+  return FAVORITE_ID.test(id) && entry && typeof entry.on === 'boolean' && Number.isFinite(entry.t) && entry.t >= 0;
+}
+function validProgress(id, list) {
+  return COURSE_ID.test(id) && Array.isArray(list) && list.every(n => Number.isInteger(n) && n >= 1 && n <= 50);
+}
+function readLog() {
+  try { return Object.fromEntries(entries(JSON.parse(syncStore('favlog') || '{}'))); }
+  catch { return {}; }
+}
+function logFavorite(course, no, on) {
+  try {
+    const log = readLog();
+    log[`${courseId(course)}:${no}`] = {on, t:Date.now()};
+    syncStore('favlog', JSON.stringify(log));
+  } catch (err) { console.warn('未能记录收藏改动：' + err.message); }
+  scheduleSync();
+}
+// 旧版本留下的收藏没有修改时间，记为 0，任何设备上更晚的取消操作都会覆盖它。
+function localState() {
+  const favorites = {};
+  const progress = {};
+  for (const course of library) {
+    const id = courseId(course);
+    for (const no of savedNumbers(course)) favorites[`${id}:${no}`] = {on:true, t:0};
+    const done = [...savedNumbers(course, progressKey(course))];
+    if (done.length) progress[id] = done;
+  }
+  for (const [id, entry] of entries(readLog())) if (validFavorite(id, entry)) favorites[id] = entry;
+  return {favorites, progress};
+}
+function mergeState(...states) {
+  const favorites = {};
+  const progress = {};
+  for (const state of states) {
+    for (const [id, entry] of entries(state.favorites)) {
+      if (validFavorite(id, entry) && !(favorites[id] && favorites[id].t >= entry.t)) favorites[id] = {on:entry.on, t:entry.t};
+    }
+    for (const [id, list] of entries(state.progress)) {
+      if (validProgress(id, list)) progress[id] = [...new Set([...(progress[id] || []), ...list])].sort((a,b) => a-b);
+    }
+  }
+  const sorted = object => Object.fromEntries(Object.keys(object).sort().map(id => [id, object[id]]));
+  return {version:1, favorites:sorted(favorites), progress:sorted(progress)};
+}
+function applyLocal(state) {
+  const write = (key, list) => list.length ? localStorage.setItem(key, JSON.stringify(list)) : localStorage.removeItem(key);
+  for (const course of library) {
+    const id = courseId(course);
+    const favorites = [];
+    for (let no = 1; no <= 50; no++) if (state.favorites[`${id}:${no}`]?.on) favorites.push(no);
+    write(courseKey(course), favorites);
+    write(progressKey(course), state.progress[id] || []);
+  }
+  syncStore('favlog', JSON.stringify(Object.fromEntries(Object.entries(state.favorites).filter(([, entry]) => entry.t > 0))));
+}
+async function github(url, options = {}) {
+  let response;
+  try {
+    response = await fetch(url, {...options, cache:'no-store', headers:{
+      Accept:'application/vnd.github+json',
+      Authorization:`Bearer ${syncToken()}`,
+      'X-GitHub-Api-Version':'2022-11-28',
+      ...(options.body ? {'Content-Type':'application/json'} : {})
+    }});
+  } catch { throw new Error('网络连接失败，稍后会自动重试。'); }
+  if (!response.ok) {
+    const err = new Error(response.status === 401 ? 'Token 无效或已过期，请重新填写。'
+      : response.status === 403 || response.status === 404 ? `GitHub 拒绝了请求（${response.status}），请确认 Token 拥有 Gists 读写权限。`
+      : `GitHub 请求失败（${response.status}）。`);
+    err.status = response.status;
+    throw err;
+  }
+  return response.json();
+}
+async function loadGist() {
+  const id = syncStore('gist');
+  if (id) {
+    try { return await github(`${GIST_API}/${id}`); }
+    catch (err) { if (err.status !== 404) throw err; syncStore('gist', null); }
+  }
+  for (let page = 1; page <= 10; page++) {
+    const list = await github(`${GIST_API}?per_page=100&page=${page}`);
+    const found = list.find(gist => gist.files && gist.files[syncFile()]);
+    if (found) {
+      syncStore('gist', found.id);
+      return github(`${GIST_API}/${found.id}`);
+    }
+    if (list.length < 100) break;
+  }
+  return null;
+}
+async function runSync() {
+  const gist = await loadGist();
+  const file = gist && gist.files[syncFile()];
+  let remote = {};
+  if (file) {
+    try { remote = JSON.parse(file.content); }
+    catch { throw new Error('云端记录格式异常，请在 GitHub 中检查同步用的 Gist。'); }
+  }
+  const merged = mergeState(localState(), remote);
+  applyLocal(merged);
+  refreshView();
+  const content = JSON.stringify(merged, null, 1);
+  if (file && file.content === content) return;
+  const files = {[syncFile()]:{content}};
+  const saved = gist
+    ? await github(`${GIST_API}/${gist.id}`, {method:'PATCH', body:JSON.stringify({files})})
+    : await github(GIST_API, {method:'POST', body:JSON.stringify({
+        description:'日语自习室 · 收藏与做题进度同步（请勿删除）', public:false, files
+      })});
+  syncStore('gist', saved.id);
+}
+function setSyncState(text, label, bad = false) {
+  syncStatus.textContent = text;
+  syncStatus.classList.toggle('bad', bad);
+  syncToggle.textContent = '☁ ' + label;
+}
+function syncNow() {
+  clearTimeout(syncTimer);
+  if (!syncToken()) return Promise.resolve();
+  if (syncRunning) {
+    syncAgain = true;
+    return syncRunning;
+  }
+  syncDirty = false;
+  setSyncState('正在与 GitHub 同步…', '同步中…');
+  syncRunning = runSync()
+    .then(() => {
+      const time = new Date().toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'});
+      setSyncState(`已同步 · ${time}`, '已同步');
+    })
+    .catch(err => {
+      syncDirty = true;
+      setSyncState('同步失败：' + err.message, '同步失败', true);
+    })
+    .finally(() => {
+      syncRunning = null;
+      if (syncAgain) {
+        syncAgain = false;
+        syncNow();
+      }
+    });
+  return syncRunning;
+}
+function scheduleSync() {
+  if (!syncToken()) return;
+  syncDirty = true;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncNow, 3000);
+  if (!syncRunning) setSyncState('有改动，稍后自动同步。', '待同步');
+}
+function refreshView() {
+  if (main.hidden) return;
+  if (!levels.hidden) showLevels(favoritesOnly);
+  else if (!nav.hidden) showCourses(false);
+}
+function initSync() {
+  syncInput.value = '';
+  if (syncToken()) syncNow();
+  else setSyncState('尚未开启：收藏和做题进度目前只保存在本浏览器。', '云同步');
+}
+syncToggle.onclick = () => {
+  const open = syncPanel.hidden;
+  syncPanel.hidden = !open;
+  syncToggle.setAttribute('aria-expanded', String(open));
+  if (open && !syncToken()) syncInput.focus();
+};
+document.querySelector('#syncSave').onclick = async () => {
+  const token = syncInput.value.trim();
+  if (!/^(github_pat_|ghp_|gho_)\w+$/.test(token)) {
+    setSyncState('请粘贴完整的 GitHub Token。', syncToken() ? '同步失败' : '云同步', true);
+    return;
+  }
+  try {
+    if (syncToken() !== token) syncStore('gist', null);
+    syncStore('token', token);
+  } catch (err) {
+    setSyncState('无法保存 Token：' + err.message, '同步失败', true);
+    return;
+  }
+  syncInput.value = '';
+  await syncNow();
+  refreshView();
+};
+document.querySelector('#syncNow').onclick = () => {
+  if (!syncToken()) setSyncState('请先填写 GitHub Token。', '云同步', true);
+  else syncNow();
+};
+document.querySelector('#syncOff').onclick = () => {
+  if (!syncToken() || !confirm('在本设备断开云同步？本地和云端已有的记录都会保留。')) return;
+  clearTimeout(syncTimer);
+  syncStore('token', null);
+  syncStore('gist', null);
+  syncDirty = false;
+  setSyncState('已在本设备断开，记录只保存在本浏览器。', '云同步');
+  refreshView();
+};
+document.addEventListener('visibilitychange', () => {
+  if (syncToken() && (document.hidden ? syncDirty : true)) syncNow();
+});
 </script>
 </html>
