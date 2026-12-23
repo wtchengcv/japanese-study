@@ -169,7 +169,7 @@
   </nav>
 </main>
 <section id="reader" hidden>
-  <header><button id="back">‹ 课程目录</button><span>返回后清空本次作答，保留收藏和做题进度</span></header>
+  <header><button id="back">‹ 课程目录</button><span>作答自动保存 · 点「全部重做」可清空</span></header>
   <iframe title="文法练习"></iframe>
 </section>
 <script>
@@ -204,6 +204,7 @@ let currentLevel = 'N5';
 let favoritesOnly = false;
 let storagePrefix;
 let progressPrefix;
+let answersPrefix;
 let activeCourse;
 
 function courseKey(course) {
@@ -228,6 +229,31 @@ function markDone(no) {
     localStorage.setItem(progressKey(activeCourse), JSON.stringify([...done]));
     scheduleSync();
   } catch (err) { console.warn('未能保存做题进度：' + err.message); }
+}
+function answersKey(course) {
+  return `${answersPrefix}${course.level}:${course.title.slice(0,2)}`;
+}
+// 每题记录 {a: 选项下标或 null(已清空), t: 修改时间}，清空也保留时间，便于跨设备合并。
+function readAnswers(course) {
+  try {
+    const data = JSON.parse(localStorage.getItem(answersKey(course)) || '{}');
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+  } catch { return {}; }
+}
+function writeAnswers(course, nos, a) {
+  try {
+    const answers = readAnswers(course);
+    const t = Date.now();
+    for (const no of nos) answers[no] = {a, t};
+    localStorage.setItem(answersKey(course), JSON.stringify(answers));
+    scheduleSync();
+  } catch (err) { console.warn('未能保存作答：' + err.message); }
+}
+function saveAnswer(no, a) { writeAnswers(activeCourse, [no], a); }
+function clearAnswers(nos) { if (nos.length) writeAnswers(activeCourse, nos, null); }
+function savedAnswer(no) {
+  const entry = readAnswers(activeCourse)[no];
+  return entry && Number.isInteger(entry.a) ? entry.a : null;
 }
 function readProgress(courses) {
   try {
@@ -333,6 +359,16 @@ function withFavorites(html, numbers) {
   swap("box.querySelectorAll('button').forEach(x => { x.disabled = true; });",
     "box.querySelectorAll('button').forEach(x => { x.classList.remove('right', 'wrong'); }); card.classList.remove('ok', 'ng');");
   swap("state.set(q, { ok, userText });", "state.set(q, { ok, userText }); parent.markDone(q.no);");
+  // 作答按原始选项下标保存，重新打开时恢复所选选项和对错。
+  swap("const b = el('button', '', ruby(opt));", "const b = el('button', '', ruby(opt)); b.dataset.i = q.o.indexOf(opt);");
+  swap("const ok = opt === q.o[0];", "const ok = opt === q.o[0]; parent.saveAnswer(q.no, q.o.indexOf(opt));");
+  swap("    quiz.appendChild(card);", `    quiz.appendChild(card);
+    { const a = parent.savedAnswer(q.no); const b = a === null ? null : card.querySelector('.opts button[data-i="' + a + '"]');
+      if (b) { b.classList.add(a === 0 ? 'right' : 'wrong'); finish(q, card, a === 0, plain(q.o[a])); } }`);
+  swap("document.getElementById('redoAll').addEventListener('click', () => {",
+    "document.getElementById('redoAll').addEventListener('click', () => { parent.clearAnswers(current.map(q => q.no));");
+  swap("document.getElementById('redoWrong').addEventListener('click', () => {",
+    "document.getElementById('redoWrong').addEventListener('click', () => { parent.clearAnswers(current.filter(q => state.has(q) && !state.get(q).ok).map(q => q.no));");
   if (!numbers) return html;
   return html.replace('function init() {',`function init() {
       const saved = new Set(${JSON.stringify(numbers)});
@@ -410,6 +446,7 @@ form.onsubmit = async event => {
     });
     storagePrefix = `japanese-study:favorites:${user}:`;
     progressPrefix = `japanese-study:progress:${user}:`;
+    answersPrefix = `japanese-study:answers:${user}:`;
     syncUser = user;
     form.hidden = true;
     document.querySelector('#identity').textContent = '当前账号 · ' + user;
@@ -463,6 +500,10 @@ function validFavorite(id, entry) {
 function validProgress(id, list) {
   return COURSE_ID.test(id) && Array.isArray(list) && list.every(n => Number.isInteger(n) && n >= 1 && n <= 50);
 }
+function validAnswer(id, entry) {
+  return FAVORITE_ID.test(id) && entry && (entry.a === null || (Number.isInteger(entry.a) && entry.a >= 0 && entry.a < 10))
+    && Number.isFinite(entry.t) && entry.t > 0;
+}
 function readLog() {
   try { return Object.fromEntries(entries(JSON.parse(syncStore('favlog') || '{}'))); }
   catch { return {}; }
@@ -479,18 +520,21 @@ function logFavorite(course, no, on) {
 function localState() {
   const favorites = {};
   const progress = {};
+  const answers = {};
   for (const course of library) {
     const id = courseId(course);
     for (const no of savedNumbers(course)) favorites[`${id}:${no}`] = {on:true, t:0};
     const done = [...savedNumbers(course, progressKey(course))];
     if (done.length) progress[id] = done;
+    for (const [no, entry] of entries(readAnswers(course))) answers[`${id}:${no}`] = entry;
   }
   for (const [id, entry] of entries(readLog())) if (validFavorite(id, entry)) favorites[id] = entry;
-  return {favorites, progress};
+  return {favorites, progress, answers};
 }
 function mergeState(...states) {
   const favorites = {};
   const progress = {};
+  const answers = {};
   for (const state of states) {
     for (const [id, entry] of entries(state.favorites)) {
       if (validFavorite(id, entry) && !(favorites[id] && favorites[id].t >= entry.t)) favorites[id] = {on:entry.on, t:entry.t};
@@ -498,18 +542,27 @@ function mergeState(...states) {
     for (const [id, list] of entries(state.progress)) {
       if (validProgress(id, list)) progress[id] = [...new Set([...(progress[id] || []), ...list])].sort((a,b) => a-b);
     }
+    for (const [id, entry] of entries(state.answers)) {
+      if (validAnswer(id, entry) && !(answers[id] && answers[id].t >= entry.t)) answers[id] = {a:entry.a, t:entry.t};
+    }
   }
   const sorted = object => Object.fromEntries(Object.keys(object).sort().map(id => [id, object[id]]));
-  return {version:1, favorites:sorted(favorites), progress:sorted(progress)};
+  return {version:1, favorites:sorted(favorites), progress:sorted(progress), answers:sorted(answers)};
 }
 function applyLocal(state) {
   const write = (key, list) => list.length ? localStorage.setItem(key, JSON.stringify(list)) : localStorage.removeItem(key);
   for (const course of library) {
     const id = courseId(course);
     const favorites = [];
-    for (let no = 1; no <= 50; no++) if (state.favorites[`${id}:${no}`]?.on) favorites.push(no);
+    const answers = {};
+    for (let no = 1; no <= 50; no++) {
+      if (state.favorites[`${id}:${no}`]?.on) favorites.push(no);
+      if (state.answers[`${id}:${no}`]) answers[no] = state.answers[`${id}:${no}`];
+    }
     write(courseKey(course), favorites);
     write(progressKey(course), state.progress[id] || []);
+    if (Object.keys(answers).length) localStorage.setItem(answersKey(course), JSON.stringify(answers));
+    else localStorage.removeItem(answersKey(course));
   }
   syncStore('favlog', JSON.stringify(Object.fromEntries(Object.entries(state.favorites).filter(([, entry]) => entry.t > 0))));
 }
